@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://api.deadlock-api.com; img-src data:">
+<title>xVh Ranks</title>
+<link rel="icon" href="data:,">
+<style>
+html{background:#0e1626;color:#ffefd7;font:16px/1.5 Georgia,"Times New Roman",serif}
+body{margin:0;min-height:100vh;display:grid;align-items:end}
+p{margin:0;padding:2.5rem clamp(1.25rem,6vw,5rem);max-width:44ch}
+a{color:inherit;text-underline-offset:.2em}
+a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
+</style>
+</head>
+<body>
+<p>xVh Ranks feeds a Deadlock mod with ranks and match counts from <a href="https://deadlock-api.com">deadlock-api.com</a>.</p>
+<script>
+"use strict";
+(() => {
+  const API = "https://api.deadlock-api.com/v1";
+  const MODES = "game_mode=normal,street_brawl";
+  const MIN = 60e3;
+  const FRESH = { known: 30 * MIN, unknown: 5 * MIN, ties: 30 * MIN, tiesWaiting: 5 * MIN };
+  const KEEP = { people: 3000, boards: 60, recent: 50, own: 3 * 1440 * MIN };
+  const FETCH_LIMIT = 10e3;
+  const FRAME = 900;
+
+  // ---- storage
+  const memory = {};
+  const load = (key, empty) => {
+    if (key in memory) return memory[key];
+    let value = null;
+    try { value = JSON.parse(localStorage.getItem("xr1." + key)); } catch (e) { value = null; }
+    return (memory[key] = value === null ? empty : value);
+  };
+  const save = (key, value) => {
+    memory[key] = value;
+    try { localStorage.setItem("xr1." + key, JSON.stringify(value)); } catch (e) { /* full or blocked: memory still works */ }
+  };
+  const trim = (map, limit, age) => {
+    const keys = Object.keys(map);
+    if (keys.length <= limit) return map;
+    keys.sort((a, b) => age(map[b]) - age(map[a]));
+    return Object.fromEntries(keys.slice(0, limit).map((k) => [k, map[k]]));
+  };
+
+  // ---- one request at a time
+  let line = Promise.resolve();
+  const fetchJson = (path) => {
+    const run = async () => {
+      const wait = load("hold", 0) - Date.now();
+      if (wait > 0) throw new Error("hold");
+      const stop = new AbortController();
+      const timer = setTimeout(() => stop.abort(), FETCH_LIMIT);
+      try {
+        const res = await fetch(API + path, { signal: stop.signal, credentials: "omit" });
+        if (res.status === 429 || res.status === 503) {
+          const said = res.headers.get("retry-after");
+          const secs = /^\d+$/.test(said || "") ? Number(said) : (Date.parse(said) - Date.now()) / 1000;
+          save("hold", Date.now() + Math.min(3600, Math.max(5, secs || 60)) * 1000);
+        }
+        if (!res.ok) throw new Error("http " + res.status);
+        return await res.json();
+      } finally { clearTimeout(timer); }
+    };
+    const result = line.then(run, run);
+    line = result.catch(() => {});
+    return result;
+  };
+
+  // ---- sources
+  const people = {
+    r: {
+      store: "rank",
+      path: (ids) => `/players/rank?account_ids=${ids}`,
+      read: (row) => row.badge || 0,
+    },
+    s: {
+      store: "stat",
+      path: (ids) => `/analytics/scoreboards/players?sort_by=winrate&min_matches=1&limit=100&${MODES}&account_ids=${ids}`,
+      read: (row) => (row.matches ? [row.matches, Math.round(row.value * 1000)] : 0),
+    },
+  };
+
+  const cached = (kind, ids) => {
+    const store = load(people[kind].store, {});
+    const now = Date.now();
+    const have = {};
+    const missing = [];
+    for (const id of ids) {
+      const hit = store[id];
+      if (hit && now - hit[1] < (hit[0] ? FRESH.known : FRESH.unknown)) have[id] = hit[0];
+      else missing.push(id);
+    }
+    return { have, missing };
+  };
+  const fetchPeople = async (kind, ids) => {
+    const rows = await fetchJson(people[kind].path(ids.join(",")));
+    const now = Date.now();
+    const out = Object.fromEntries(ids.map((id) => [id, 0]));
+    for (const row of rows) if (row.account_id in out) out[row.account_id] = people[kind].read(row);
+    const store = load(people[kind].store, {});
+    for (const id of ids) store[id] = [out[id], now];
+    save(people[kind].store, trim(store, KEEP.people, (v) => v[1]));
+    return out;
+  };
+
+  // ---- own matches: counted here until the service lists them
+  const waiting = (me) => load("own", []).filter((m) => m.me === me && Date.now() - m.at < KEEP.own && !(m.mates && m.foes));
+
+  const ties = async (me) => {
+    const old = load("ties", null);
+    const age = old && old.me === me ? Date.now() - old.at : Infinity;
+    if (age < (waiting(me).length ? FRESH.tiesWaiting : FRESH.ties)) return old;
+    const shrink = (rows, key, seen, all) => {
+      const out = {};
+      for (const row of rows) {
+        out[row[key]] = [row.matches_played, row.wins];
+        for (const id of row.matches) { all.add(id); if (seen.has(id)) seen.set(id, true); }
+      }
+      return out;
+    };
+    const mine = load("own", []);
+    const all = new Set();
+    const inMates = new Map(mine.map((m) => [m.id, false]));
+    const inFoes = new Map(inMates);
+    const mates = shrink(await fetchJson(`/players/${me}/mate-stats?${MODES}`), "mate_id", inMates, all);
+    const foes = shrink(await fetchJson(`/players/${me}/enemy-stats?${MODES}`), "enemy_id", inFoes, all);
+    for (const m of mine) if (m.me === me) { m.mates = m.mates || inMates.get(m.id); m.foes = m.foes || inFoes.get(m.id); }
+    save("own", mine.filter((m) => Date.now() - m.at < KEEP.own));
+    const recent = [...all].sort((a, b) => b - a).slice(0, KEEP.recent);
+    const fresh = { me, at: Date.now(), mates, foes, recent };
+    save("ties", fresh);
+    return fresh;
+  };
+
+  const tiesFor = (me, ids, known) => {
+    const open = waiting(me);
+    const out = {};
+    for (const id of ids) {
+      if (id === me) continue;
+      const w = known.mates[id] || [0, 0];
+      const a = known.foes[id] || [0, 0];
+      const plus = (side, seen) => open.filter((m) => !m[seen] && m[side].includes(id)).length;
+      out[id] = [w[0] + plus("with", "mates"), w[1], a[0] + plus("against", "foes"), a[1]];
+    }
+    return out;
+  };
+
+  const keepMatch = (me, board, known) => {
+    const mine = load("own", []);
+    const side = board.teams.findIndex((t) => t.includes(me));
+    if (!board.id || side < 0 || mine.some((m) => m.id === board.id && m.me === me)) return 0;
+    if (known && known.recent.length && (known.recent.includes(board.id) || board.id < known.recent[known.recent.length - 1])) return 0;
+    mine.push({
+      me, id: board.id, at: Date.now(), mates: false, foes: false,
+      with: board.teams[side].filter((id) => id !== me),
+      against: board.teams[1 - side] || [],
+    });
+    save("own", mine);
+    return 1;
+  };
+
+  // ---- parties of a finished match
+  const clusters = (team, friends) => {
+    const left = new Set(team);
+    const out = [];
+    for (const id of team) {
+      if (!left.delete(id)) continue;
+      const group = [id];
+      for (const at of group) {
+        for (const other of [...left]) {
+          if ((friends[at] || []).includes(other) || (friends[other] || []).includes(at)) { left.delete(other); group.push(other); }
+        }
+      }
+      if (group.length > 1) out.push(group);
+    }
+    return out;
+  };
+  const partyAt = (start) => {
+    const before = load("notes", []).filter((n) => start && n.at <= start);
+    return before.length ? before[before.length - 1].ids : null;
+  };
+  const parties = async (me, board) => {
+    const store = load("boards", {});
+    const ids = board.teams.flat();
+    const same = store[board.id] && store[board.id].ids === ids.join();
+    const old = same ? store[board.id] : {};
+    const counted = load("own", []).some((m) => m.id === board.id && m.me === me);
+    const party = old.party || (counted && (board.party || partyAt(board.start))) || null;
+    let groups = old.groups;
+    if (!groups || (party && !old.party)) {
+      const friends = {};
+      for (const row of await fetchJson(`/players/steam?account_ids=${ids.join(",")}`)) {
+        friends[row.account_id] = (row.friends || []).map((f) => f.account_id);
+      }
+      const open = (id) => !party || (id !== me && !party.includes(id));
+      groups = board.teams.flatMap((team) => clusters(team.filter(open), friends));
+    }
+    if (board.id) {
+      store[board.id] = { at: Date.now(), ids: ids.join(), party, groups };
+      save("boards", trim(store, KEEP.boards, (v) => v.at));
+    }
+    const home = board.teams.find((t) => t.includes(me)) || [];
+    const own = party ? home.filter((id) => party.includes(id)) : groups.find((g) => g.includes(me)) || [];
+    return { id: board.id, own: own.length > 1 ? own : [], groups: groups.filter((g) => !g.includes(me)) };
+  };
+
+  // ---- answers
+  let current = 0;
+  let frames = [];
+  let asked = null;
+  let size = FRAME;
+
+  const show = () => {
+    if (!asked || !frames[asked.n]) return;
+    document.title = `XR1~${current}~${asked.n}~${asked.again}~${frames[asked.n]}`;
+    asked = null;
+  };
+  const say = (message, last) => {
+    const text = JSON.stringify(message);
+    for (let i = 0; i < text.length; i += size) {
+      const chunk = text.slice(i, i + size);
+      const end = i + size >= text.length;
+      frames.push(`${end ? (last ? ";" : ".") : "+"}~${chunk.length}~${chunk}`);
+    }
+    show();
+  };
+
+  const answer = async (seq, ask) => {
+    current = seq;
+    frames = [];
+    size = Math.min(FRAME, Math.max(40, ask.frame || FRAME));
+    asked = { n: 0, again: 0 };
+    if (Number.isInteger(ask.prefs)) save("prefs", ask.prefs);
+    const me = ask.me || 0;
+    if (me) save("me", me);
+    if (Array.isArray(ask.party)) save("notes", load("notes", []).slice(-11).concat({ at: Date.now(), ids: ask.party }));
+    const ids = (ask.ids || []).slice(0, 40);
+    const want = ask.want || "";
+    const steps = [];
+    const first = { prefs: load("prefs", null) };
+    if (!me && load("me", 0)) first.me = load("me", 0);
+
+    for (const kind of ["r", "s"]) {
+      if (!want.includes(kind)) continue;
+      const { have, missing } = cached(kind, ids);
+      first[kind] = have;
+      if (missing.length) steps.push([kind, async () => ({ [kind]: await fetchPeople(kind, missing) })]);
+    }
+    const board = ask.board;
+    if (board && Array.isArray(board.teams)) {
+      steps.push(["b", async () => ({ b: await parties(me, board) })]);
+    }
+    if (me && (want.includes("t") || (board && board.live))) {
+      steps.unshift(["t", async () => {
+        let known = null;
+        let failed = null;
+        try { known = await ties(me); } catch (e) {
+          failed = e;
+          const old = load("ties", null);
+          if (old && old.me === me) known = old;
+        }
+        const out = {};
+        if (board && board.live) out.kept = keepMatch(me, board, known);
+        if (!known) throw Object.assign(failed, { out });
+        out.t = tiesFor(me, ids, known);
+        return out;
+      }]);
+      steps.sort((a, b) => "rstb".indexOf(a[0]) - "rstb".indexOf(b[0]));
+    }
+
+    say(first, !steps.length);
+    for (let i = 0; i < steps.length; i++) {
+      let part;
+      try { part = await steps[i][1](); } catch (e) {
+        part = Object.assign({ miss: steps[i][0] }, e && e.out);
+        const wait = load("hold", 0) - Date.now();
+        if (wait > 0) part.hold = Math.ceil(wait / 1000);
+      }
+      if (current !== seq) return;
+      say(part, i === steps.length - 1);
+    }
+  };
+
+  const listen = () => {
+    const [version, seq, verb, a, b] = location.hash.slice(1).split("/");
+    if (version !== "1") return;
+    const n = Number(seq);
+    if (verb === "ask") {
+      let ask = null;
+      try { ask = JSON.parse(decodeURIComponent(a)); } catch (e) { return; }
+      if (n !== current) answer(n, ask);
+    } else if (verb === "get" && n === current) {
+      asked = { n: Number(a), again: Number(b) || 0 };
+      show();
+    }
+  };
+
+  addEventListener("hashchange", listen);
+  addEventListener("storage", (e) => { if (e.key === "xr1.tab") document.title = "XR1~0~0~0~!~0~" + Date.now(); });
+  if (location.hash) {
+    try { localStorage.setItem("xr1.tab", String(Math.random())); } catch (e) { /* private window */ }
+    listen();
+  }
+})();
+</script>
+</body>
+</html>

@@ -24,7 +24,12 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
   const MODES = "game_mode=normal,street_brawl";
   const MIN = 60e3;
   const FRESH = { known: 30 * MIN, unknown: 5 * MIN, ties: 30 * MIN, tiesWaiting: 5 * MIN };
-  const KEEP = { people: 3000, boards: 60, recent: 50, own: 3 * 1440 * MIN };
+  const DAY = 1440 * MIN;
+  // A rank moves by a step or two in two weeks of play; older than that, an empty place says more than the old badge.
+  const SHOW = { people: 14 * DAY, ties: 30 * DAY };
+  const KEEP = { people: 3000, boards: 60, recent: 50, own: 3 * DAY, friends: 30 * DAY };
+  const MOST = 100;
+  const POOL = 200;
   const FETCH_LIMIT = 10e3;
   const FRAME = 900;
   const TIES = 2;
@@ -48,9 +53,10 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     return Object.fromEntries(keys.slice(0, limit).map((k) => [k, map[k]]));
   };
 
-  // ---- one request at a time
-  let line = Promise.resolve();
+  // ---- requests: side by side, never two of the same
+  const flying = {};
   const fetchJson = (path) => {
+    if (flying[path]) return flying[path];
     const run = async () => {
       const wait = load("hold", 0) - Date.now();
       if (wait > 0) throw new Error("hold");
@@ -67,9 +73,10 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
         return await res.json();
       } finally { clearTimeout(timer); }
     };
-    const result = line.then(run, run);
-    line = result.catch(() => {});
-    return result;
+    const over = () => { delete flying[path]; };
+    flying[path] = run();
+    flying[path].then(over, over);
+    return flying[path];
   };
 
   // ---- sources
@@ -91,12 +98,15 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     const now = Date.now();
     const have = {};
     const missing = [];
+    const old = [];
     for (const id of ids) {
       const hit = store[id];
-      if (hit && now - hit[1] < (hit[0] ? FRESH.known : FRESH.unknown)) have[id] = hit[0];
-      else missing.push(id);
+      if (hit && now - hit[1] < SHOW.people) have[id] = hit[0];
+      if (hit && now - hit[1] < (hit[0] ? FRESH.known : FRESH.unknown)) continue;
+      missing.push(id);
+      if (id in have) old.push(id);
     }
-    return { have, missing };
+    return { have, missing, old };
   };
   const fetchPeople = async (kind, ids) => {
     const rows = await fetchJson(people[kind].path(ids.join(",")));
@@ -112,10 +122,14 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
   // ---- own matches: counted here until the service lists them
   const waiting = (me) => load("own", []).filter((m) => m.me === me && Date.now() - m.at < KEEP.own && !(m.mates && m.foes));
 
-  const ties = async (me) => {
+  const storedTies = (me) => {
     const old = load("ties", null);
-    const age = old && old.me === me ? Date.now() - old.at : Infinity;
-    if (old && old.v === TIES && age < (waiting(me).length ? FRESH.tiesWaiting : FRESH.ties)) return old;
+    return old && old.me === me && old.v === TIES && Date.now() - old.at < SHOW.ties ? old : null;
+  };
+  const tiesFresh = (me, known) => !!known && Date.now() - known.at < (waiting(me).length ? FRESH.tiesWaiting : FRESH.ties);
+  const ties = async (me) => {
+    const old = storedTies(me);
+    if (tiesFresh(me, old)) return old;
     const shrink = (rows, key, seen, all) => {
       const out = {};
       for (const row of rows) {
@@ -124,12 +138,13 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
       }
       return out;
     };
+    const [mateRows, foeRows] = await Promise.all([fetchJson(`/players/${me}/mate-stats?${MODES}`), fetchJson(`/players/${me}/enemy-stats?${MODES}`)]);
     const mine = load("own", []);
     const all = new Set();
     const inMates = new Map(mine.map((m) => [m.id, false]));
     const inFoes = new Map(inMates);
-    const mates = shrink(await fetchJson(`/players/${me}/mate-stats?${MODES}`), "mate_id", inMates, all);
-    const foes = shrink(await fetchJson(`/players/${me}/enemy-stats?${MODES}`), "enemy_id", inFoes, all);
+    const mates = shrink(mateRows, "mate_id", inMates, all);
+    const foes = shrink(foeRows, "enemy_id", inFoes, all);
     for (const m of mine) if (m.me === me) { m.mates = m.mates || inMates.get(m.id); m.foes = m.foes || inFoes.get(m.id); }
     save("own", mine.filter((m) => Date.now() - m.at < KEEP.own));
     const recent = [...all].sort((a, b) => b - a).slice(0, KEEP.recent);
@@ -152,9 +167,12 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     return (times && times.me === me && times.at[match]) || (own ? Math.floor((own.start || own.at) / 1000) : 0);
   };
   // One request holds every start time. It is made only for a match without one, and once per refresh of the ties at most.
-  const learnTimes = async (me, matches, known) => {
+  const timesKnown = (me, matches, known) => {
     const old = load("times", null);
-    if ((old && old.me === me && old.asked === known.at) || matches.every((m) => !m || startOf(me, m))) return;
+    return (old && old.me === me && old.asked === known.at) || matches.every((m) => !m || startOf(me, m));
+  };
+  const learnTimes = async (me, matches, known) => {
+    if (timesKnown(me, matches, known)) return;
     const at = {};
     for (const row of await fetchJson(`/players/${me}/match-history`)) at[row.match_id] = row.start_time;
     save("times", { me, asked: known.at, at });
@@ -215,9 +233,15 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     const before = load("notes", []).filter((n) => start && n.at <= start);
     return before.length ? before[before.length - 1].ids : null;
   };
-  const parties = async (me, board) => {
-    const store = load("boards", {});
+  // counted: settled once the match just played is in the counts, which decides whose party it was.
+  const parties = async (me, board, counting) => {
     const ids = board.teams.flat();
+    const askFriends = () => fetchJson(`/players/steam?account_ids=${ids.join(",")}`);
+    const before = load("boards", {})[board.id];
+    const early = before && before.ids === ids.join() && before.groups ? null : askFriends();
+    if (early) early.catch(() => {});
+    await counting;
+    const store = load("boards", {});
     const same = store[board.id] && store[board.id].ids === ids.join();
     const old = same ? store[board.id] : {};
     const counted = load("own", []).some((m) => m.id === board.id && m.me === me);
@@ -225,7 +249,7 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     let groups = old.groups;
     if (!groups || (party && !old.party)) {
       const friends = {};
-      for (const row of await fetchJson(`/players/steam?account_ids=${ids.join(",")}`)) {
+      for (const row of await (early || askFriends())) {
         friends[row.account_id] = (row.friends || []).map((f) => f.account_id);
       }
       const open = (id) => !party || (id !== me && !party.includes(id));
@@ -240,6 +264,21 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     const known = load("ties", null);
     const last = me && board.id && known && known.me === me ? lastBefore(me, board, known) : undefined;
     return { id: board.id, own: own.length > 1 ? own : [], groups: groups.filter((g) => !g.includes(me)), last };
+  };
+
+  // ---- the friends list as last seen, so that a new start can prepare it before the game shows it
+  const remember = (list) => {
+    const now = Date.now();
+    const kept = Object.entries(load("friends", {})).filter(([, at]) => now - at < KEEP.friends);
+    save("friends", trim({ ...Object.fromEntries(kept), ...Object.fromEntries(list.map((id) => [id, now])) }, MOST, (at) => at));
+  };
+  // The players seen last, for the names of the next match.
+  const pool = (me, ids) => {
+    const store = load("rank", {});
+    const seen = Object.keys(store).filter((id) => Date.now() - store[id][1] < SHOW.people && !ids.includes(Number(id)));
+    const latest = seen.sort((a, b) => store[b][1] - store[a][1]).slice(0, POOL).map(Number);
+    const known = storedTies(me);
+    return { pool: 1, r: Object.fromEntries(latest.map((id) => [id, store[id][0]])), t: known ? tiesFor(me, latest, known) : {} };
   };
 
   // ---- answers
@@ -269,27 +308,41 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     size = Math.min(FRAME, Math.max(40, ask.frame || FRAME));
     asked = { n: 0, again: 0 };
     if (Number.isInteger(ask.prefs)) save("prefs", ask.prefs);
-    const me = ask.me || 0;
+    const me = ask.me || (ask.prep && load("me", 0)) || 0;
     if (me) save("me", me);
     if (Array.isArray(ask.party)) save("notes", load("notes", []).slice(-11).concat({ at: Date.now(), ids: ask.party }));
-    const ids = (ask.ids || []).slice(0, 40);
+    if (Array.isArray(ask.list) && ask.list.length) remember(ask.list);
+    const friends = ask.prep ? Object.keys(load("friends", {})).map(Number) : [];
+    const ids = [...new Set([...(ask.ids || []), ...friends])].slice(0, MOST);
     const want = ask.want || "";
     const steps = [];
     const first = { prefs: load("prefs", null) };
-    if (!me && load("me", 0)) first.me = load("me", 0);
+    if (!ask.me && load("me", 0)) first.me = load("me", 0);
+    first.old = {};
 
     for (const kind of ["r", "s"]) {
       if (!want.includes(kind)) continue;
-      const { have, missing } = cached(kind, ids);
+      const { have, missing, old } = cached(kind, ids);
       first[kind] = have;
+      if (old.length) first.old[kind] = old;
       if (missing.length) steps.push([kind, async () => ({ [kind]: await fetchPeople(kind, missing) })]);
     }
     const board = ask.board;
-    if (board && Array.isArray(board.teams)) {
-      steps.push(["b", async () => ({ b: await parties(me, board) })]);
+    const matchesOf = (known) => {
+      const matches = ids.map((id) => (want.includes("t") ? lastMatch(me, id, known) : 0));
+      if (board && board.id) for (const id of board.teams.flat()) if (id !== me) matches.push(lastMatch(me, id, known, board.id));
+      if (ask.prep) matches.push(known.recent[0]);
+      return matches;
+    };
+    // A match that may have to be counted first waits for the service, or the counts would jump.
+    const stored = me && want.includes("t") && !(board && board.live) ? storedTies(me) : null;
+    const settled = !!stored && tiesFresh(me, stored) && timesKnown(me, matchesOf(stored), stored);
+    if (stored) {
+      first.t = tiesFor(me, ids, stored);
+      if (!settled) first.old.t = 1;
     }
-    if (me && (want.includes("t") || (board && board.live))) {
-      steps.unshift(["t", async () => {
+    if (me && !settled && (want.includes("t") || (board && board.live))) {
+      steps.push(["t", async () => {
         let known = null;
         let failed = null;
         try { known = await ties(me); } catch (e) {
@@ -300,26 +353,32 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
         const out = {};
         if (board && board.live) out.kept = keepMatch(me, board, known);
         if (!known) throw Object.assign(failed, { out });
-        const matches = ids.map((id) => (want.includes("t") ? lastMatch(me, id, known) : 0));
-        if (board && board.id) for (const id of board.teams.flat()) if (id !== me) matches.push(lastMatch(me, id, known, board.id));
-        try { await learnTimes(me, matches, known); } catch (e) { /* the counts are still right without the date */ }
+        try { await learnTimes(me, matchesOf(known), known); } catch (e) { /* the counts are still right without the date */ }
         out.t = tiesFor(me, ids, known);
         return out;
       }]);
-      steps.sort((a, b) => "rstb".indexOf(a[0]) - "rstb".indexOf(b[0]));
     }
 
-    say(first, !steps.length);
-    for (let i = 0; i < steps.length; i++) {
+    const everybody = ask.prep === 1;
+    const seats = board && Array.isArray(board.teams);
+    let left = steps.length + (seats ? 1 : 0);
+    say(first, !left && !everybody);
+    const running = {};
+    const start = async ([letter, work]) => {
       let part;
-      try { part = await steps[i][1](); } catch (e) {
-        part = Object.assign({ miss: steps[i][0] }, e && e.out);
+      try { part = await work(); } catch (e) {
+        part = Object.assign({ miss: letter }, e && e.out);
         const wait = load("hold", 0) - Date.now();
         if (wait > 0) part.hold = Math.ceil(wait / 1000);
       }
-      if (current !== seq) return;
-      say(part, i === steps.length - 1);
-    }
+      left--;
+      if (current === seq) say(part, !left && !everybody);
+    };
+    for (const step of steps) running[step[0]] = start(step);
+    if (seats) running.b = start(["b", async () => ({ b: await parties(me, board, running.t) })]);
+    if (!everybody) return;
+    await Promise.all(Object.values(running));
+    if (current === seq) say(pool(me, ids), true);
   };
 
   const listen = () => {

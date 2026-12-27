@@ -27,6 +27,7 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
   const KEEP = { people: 3000, boards: 60, recent: 50, own: 3 * 1440 * MIN };
   const FETCH_LIMIT = 10e3;
   const FRAME = 900;
+  const TIES = 2;
 
   // ---- storage
   const memory = {};
@@ -114,11 +115,11 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
   const ties = async (me) => {
     const old = load("ties", null);
     const age = old && old.me === me ? Date.now() - old.at : Infinity;
-    if (age < (waiting(me).length ? FRESH.tiesWaiting : FRESH.ties)) return old;
+    if (old && old.v === TIES && age < (waiting(me).length ? FRESH.tiesWaiting : FRESH.ties)) return old;
     const shrink = (rows, key, seen, all) => {
       const out = {};
       for (const row of rows) {
-        out[row[key]] = [row.matches_played, row.wins];
+        out[row[key]] = [row.matches_played, row.wins, row.matches];
         for (const id of row.matches) { all.add(id); if (seen.has(id)) seen.set(id, true); }
       }
       return out;
@@ -132,9 +133,39 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     for (const m of mine) if (m.me === me) { m.mates = m.mates || inMates.get(m.id); m.foes = m.foes || inFoes.get(m.id); }
     save("own", mine.filter((m) => Date.now() - m.at < KEEP.own));
     const recent = [...all].sort((a, b) => b - a).slice(0, KEEP.recent);
-    const fresh = { me, at: Date.now(), mates, foes, recent };
+    const fresh = { v: TIES, me, at: Date.now(), mates, foes, recent };
     save("ties", fresh);
     return fresh;
+  };
+
+  // Match ids grow with time, so the last match together is the highest id.
+  const lastMatch = (me, id, known, before) => {
+    let last = 0;
+    const look = (match) => { if (match > last && (!before || match < before)) last = match; };
+    for (const side of [known.mates, known.foes]) for (const match of (side[id] || [])[2] || []) look(match);
+    for (const m of load("own", [])) if (m.me === me && (m.with.includes(id) || m.against.includes(id))) look(m.id);
+    return last;
+  };
+  const startOf = (me, match) => {
+    const times = load("times", null);
+    const own = load("own", []).find((m) => m.id === match && m.me === me);
+    return (times && times.me === me && times.at[match]) || (own ? Math.floor((own.start || own.at) / 1000) : 0);
+  };
+  // One request holds every start time. It is made only for a match without one, and once per refresh of the ties at most.
+  const learnTimes = async (me, matches, known) => {
+    const old = load("times", null);
+    if ((old && old.me === me && old.asked === known.at) || matches.every((m) => !m || startOf(me, m))) return;
+    const at = {};
+    for (const row of await fetchJson(`/players/${me}/match-history`)) at[row.match_id] = row.start_time;
+    save("times", { me, asked: known.at, at });
+  };
+  const lastBefore = (me, board, known) => {
+    const out = {};
+    for (const id of board.teams.flat()) {
+      const match = id !== me && lastMatch(me, id, known, board.id);
+      if (match) out[id] = startOf(me, match);
+    }
+    return out;
   };
 
   const tiesFor = (me, ids, known) => {
@@ -145,7 +176,7 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
       const w = known.mates[id] || [0, 0];
       const a = known.foes[id] || [0, 0];
       const plus = (side, seen) => open.filter((m) => !m[seen] && m[side].includes(id)).length;
-      out[id] = [w[0] + plus("with", "mates"), w[1], a[0] + plus("against", "foes"), a[1]];
+      out[id] = [w[0] + plus("with", "mates"), w[1], a[0] + plus("against", "foes"), a[1], startOf(me, lastMatch(me, id, known))];
     }
     return out;
   };
@@ -156,7 +187,7 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     if (!board.id || side < 0 || mine.some((m) => m.id === board.id && m.me === me)) return 0;
     if (known && known.recent.length && (known.recent.includes(board.id) || board.id < known.recent[known.recent.length - 1])) return 0;
     mine.push({
-      me, id: board.id, at: Date.now(), mates: false, foes: false,
+      me, id: board.id, at: Date.now(), start: board.start || 0, mates: false, foes: false,
       with: board.teams[side].filter((id) => id !== me),
       against: board.teams[1 - side] || [],
     });
@@ -164,7 +195,7 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     return 1;
   };
 
-  // ---- parties of a finished match
+  // ---- parties of a finished match, or of the one being played (id 0)
   const clusters = (team, friends) => {
     const left = new Set(team);
     const out = [];
@@ -190,7 +221,7 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     const same = store[board.id] && store[board.id].ids === ids.join();
     const old = same ? store[board.id] : {};
     const counted = load("own", []).some((m) => m.id === board.id && m.me === me);
-    const party = old.party || (counted && (board.party || partyAt(board.start))) || null;
+    const party = old.party || (counted && (board.party || partyAt(board.start))) || (!board.id && board.party) || null;
     let groups = old.groups;
     if (!groups || (party && !old.party)) {
       const friends = {};
@@ -206,7 +237,9 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
     }
     const home = board.teams.find((t) => t.includes(me)) || [];
     const own = party ? home.filter((id) => party.includes(id)) : groups.find((g) => g.includes(me)) || [];
-    return { id: board.id, own: own.length > 1 ? own : [], groups: groups.filter((g) => !g.includes(me)) };
+    const known = load("ties", null);
+    const last = me && board.id && known && known.me === me ? lastBefore(me, board, known) : undefined;
+    return { id: board.id, own: own.length > 1 ? own : [], groups: groups.filter((g) => !g.includes(me)), last };
   };
 
   // ---- answers
@@ -267,6 +300,9 @@ a:focus-visible{outline:2px solid #ffc14d;outline-offset:4px}
         const out = {};
         if (board && board.live) out.kept = keepMatch(me, board, known);
         if (!known) throw Object.assign(failed, { out });
+        const matches = ids.map((id) => (want.includes("t") ? lastMatch(me, id, known) : 0));
+        if (board && board.id) for (const id of board.teams.flat()) if (id !== me) matches.push(lastMatch(me, id, known, board.id));
+        try { await learnTimes(me, matches, known); } catch (e) { /* the counts are still right without the date */ }
         out.t = tiesFor(me, ids, known);
         return out;
       }]);
